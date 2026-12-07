@@ -70,6 +70,8 @@ namespace gb::yadro::util
     struct owinpipe_stream;
     struct iwinpipe_stream;
 
+    inline constexpr DWORD pipe_io_timeout_ms = 30'000;
+
     //----------------------------------------------------------------------------------------------
     // Security of server pipe instances.
     //
@@ -137,6 +139,10 @@ namespace gb::yadro::util
         // Opt-out of FILE_FLAG_FIRST_PIPE_INSTANCE, for a deployment that deliberately runs several
         // independent server processes on one pipe name.
         bool first_pipe_instance = true;
+        // Server-side only. Idle applies to the first frame's length header, before a call ID
+        // is assembled. The other reads and writes use the regular per-I/O timeout.
+        std::chrono::milliseconds server_idle_timeout{ pipe_io_timeout_ms };
+        std::chrono::milliseconds server_io_timeout{ pipe_io_timeout_ms };
     };
 
     // Rights a winpipe_client_t requests: read, write data, and write attributes (for
@@ -226,7 +232,6 @@ namespace gb::yadro::util
     inline constexpr auto max_pipe_frame_size = 16ull * 1024 * 1024;
     inline constexpr auto max_pipe_instances = 255u;
     inline constexpr auto max_pending_pipe_connections = max_pipe_instances - 1u;
-    inline constexpr DWORD pipe_io_timeout_ms = 30'000;
     inline constexpr std::uint32_t server_disconnect = static_cast<std::uint32_t>(-1);
     inline constexpr std::uint32_t server_shutdown = static_cast<std::uint32_t>(-2);
     inline constexpr auto pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
@@ -251,6 +256,20 @@ namespace gb::yadro::util
             throw util::exception_t("failed to create pipe event: ", GetLastError());
         return event;
     }
+
+    struct pipe_server_timeouts
+    {
+        DWORD idle_ms;
+        DWORD io_ms;
+
+        explicit pipe_server_timeouts(const pipe_server_options& options)
+            : idle_ms(pipe_timeout_milliseconds(options.server_idle_timeout)),
+              io_ms(pipe_timeout_milliseconds(options.server_io_timeout))
+        {
+            if (idle_ms == 0 || io_ms == 0 || idle_ms == INFINITE || io_ms == INFINITE)
+                throw util::exception_t("server pipe timeouts must be positive and finite");
+        }
+    };
 
     //----------------------------------------------------------------------------------------------
     struct local_free_deleter
@@ -754,6 +773,28 @@ namespace gb::yadro::util
         auto get_handle() const { return _pipe.get(); }
 
     protected:
+        std::vector<char> receive_frame_with_header_timeout(DWORD header_timeout_ms) const
+        {
+            const auto event = io_event();
+            iwinpipe_stream header{ _pipe, header_timeout_ms, event };
+            std::uint64_t frame_size{};
+            header.read(reinterpret_cast<char*>(&frame_size), sizeof(frame_size));
+
+            validate_pipe_frame_size(frame_size);
+
+            std::vector<char> frame(static_cast<std::size_t>(frame_size));
+            if (!frame.empty())
+            {
+                iwinpipe_stream payload{ _pipe, _timeout_ms, event };
+                payload.read(frame.data(), static_cast<std::streamsize>(frame.size()));
+            }
+
+            if (_log_send_receive)
+                log("received: ", frame_size, " bytes");
+
+            return frame;
+        }
+
         unique_win_handle _pipe;
         std::shared_ptr<util::logger> _log;
         DWORD _timeout_ms = pipe_io_timeout_ms;
@@ -781,20 +822,7 @@ namespace gb::yadro::util
 
         std::vector<char> receive_frame() const
         {
-            iwinpipe_stream stream{ _pipe, _timeout_ms, io_event() };
-            std::uint64_t frame_size{};
-            stream.read(reinterpret_cast<char*>(&frame_size), sizeof(frame_size));
-
-            validate_pipe_frame_size(frame_size);
-
-            std::vector<char> frame(static_cast<std::size_t>(frame_size));
-            if (!frame.empty())
-                stream.read(frame.data(), static_cast<std::streamsize>(frame.size()));
-
-            if (_log_send_receive)
-                log("received: ", frame_size, " bytes");
-
-            return frame;
+            return receive_frame_with_header_timeout(_timeout_ms);
         }
 
         bool _log_send_receive = false;
@@ -985,7 +1013,8 @@ namespace gb::yadro::util
         // secured per options, see pipe_server_options
         winpipe_server_t(const std::wstring& pipename, const pipe_server_options& options, auto&& ...log_args);
 
-        winpipe_server_t(winpipe_server_t&& other) : winpipe_base_t(static_cast<winpipe_base_t&&>(other)) {}
+        winpipe_server_t(winpipe_server_t&& other)
+            : winpipe_base_t(static_cast<winpipe_base_t&&>(other)), _idle_timeout_ms(other._idle_timeout_ms) {}
         
         ~winpipe_server_t() noexcept
         {
@@ -1012,7 +1041,7 @@ namespace gb::yadro::util
 
             for (;;)
             {
-                auto fun_index = receive<std::uint32_t>();
+                auto fun_index = receive_call_id();
 
                 if (fun_index == server_shutdown)
                 {
@@ -1092,7 +1121,7 @@ namespace gb::yadro::util
             auto tuple_functions = std::forward_as_tuple(functions...);
             for (;;)
             {
-                auto call_id = receive<std::uint32_t>();
+                auto call_id = receive_call_id();
 
                 if (call_id == server_shutdown)
                 {
@@ -1195,11 +1224,24 @@ namespace gb::yadro::util
             std::shared_ptr<util::logger> log = nullptr);
 
     private:
-        winpipe_server_t(unique_win_handle pipe, std::shared_ptr<util::logger> log)
+        std::uint32_t receive_call_id() const
+        {
+            archive::imem_archive<> input{ receive_frame_with_header_timeout(_idle_timeout_ms) };
+            std::uint32_t call_id{};
+            input(call_id);
+            return call_id;
+        }
+
+        winpipe_server_t(unique_win_handle pipe, std::shared_ptr<util::logger> log,
+            pipe_server_timeouts timeouts)
             : winpipe_base_t(std::move(log))
+            , _idle_timeout_ms(timeouts.idle_ms)
         {
             _pipe = std::move(pipe);
+            _timeout_ms = timeouts.io_ms;
         }
+
+        DWORD _idle_timeout_ms = pipe_io_timeout_ms;
     };
 
     inline auto run_pipe_functions(winpipe_server_t& server, auto& functions)
@@ -1223,7 +1265,8 @@ namespace gb::yadro::util
     {
         explicit pipe_listener_t(std::wstring pipename, const pipe_server_options& options = {}, std::shared_ptr<util::logger> log = nullptr)
             : _pipename(std::move(pipename)), _security(options), _pipe_mode(server_pipe_mode(options)),
-            _first_instance_pending(options.first_pipe_instance), _log(std::move(log))
+            _first_instance_pending(options.first_pipe_instance), _log(std::move(log)),
+            _timeouts(options)
         {}
 
         pipe_listener_t(const pipe_listener_t&) = delete;
@@ -1253,6 +1296,7 @@ namespace gb::yadro::util
         void close() noexcept { _listening.reset(); }
 
         [[nodiscard]] HANDLE listening_handle() const noexcept { return _listening.get(); }
+        [[nodiscard]] pipe_server_timeouts timeouts() const noexcept { return _timeouts; }
 
     private:
         void log_pipe(HANDLE pipe, auto&&... args) const
@@ -1295,6 +1339,7 @@ namespace gb::yadro::util
         DWORD _pipe_mode;
         bool _first_instance_pending;
         std::shared_ptr<util::logger> _log;
+        pipe_server_timeouts _timeouts;
         unique_win_handle _listening;
     };
 
@@ -1447,6 +1492,8 @@ namespace gb::yadro::util
         : winpipe_base_t(std::forward<decltype(log_args)>(log_args)...)
     {
         pipe_listener_t listener{ pipename, options, _log };
+        _idle_timeout_ms = listener.timeouts().idle_ms;
+        _timeout_ms = listener.timeouts().io_ms;
         auto connected_pipe = listener.accept(nullptr);
         if (!connected_pipe)
             throw util::exception_t("pipe connection was cancelled without a shutdown event");
@@ -1465,7 +1512,7 @@ namespace gb::yadro::util
         if (!connected_pipe)
             return std::nullopt;
 
-        return winpipe_server_t{ std::move(*connected_pipe), std::move(log) };
+        return winpipe_server_t{ std::move(*connected_pipe), std::move(log), listener.timeouts() };
     }
 
     inline std::optional<winpipe_server_t> winpipe_server_t::accept(pipe_listener_t& listener, HANDLE shutdown_event,
@@ -1477,7 +1524,7 @@ namespace gb::yadro::util
 
         // publish the next instance while this connection still holds the pipe name
         listener.prepare();
-        return winpipe_server_t{ std::move(*connected_pipe), std::move(log) };
+        return winpipe_server_t{ std::move(*connected_pipe), std::move(log), listener.timeouts() };
     }
 
     //----------------------------------------------------------------------------------------------
