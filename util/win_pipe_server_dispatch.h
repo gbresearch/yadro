@@ -149,54 +149,102 @@ namespace gb::yadro::util
 
             [[nodiscard]] const char* departure() noexcept
             {
-                // FSCTL_PIPE_PEEK exposes the endpoint state even when unread data remain.
-                // Unlike PeekNamedPipe's public fields, it distinguishes CONNECTED from CLOSING.
-                constexpr DWORD fsctl_pipe_peek = 0x0011400C;
-                constexpr DWORD connected = 3;
+                // The worker owns the connected handle. Use the native FSCTL entry so
+                // NPFS receives a file-system control request, with no IOCP context.
+                constexpr ULONG fsctl_pipe_peek = 0x0011400C;
+                constexpr ULONG status_pending = 0x00000103;
+                constexpr ULONG status_buffer_overflow = 0x80000005;
+                constexpr ULONG status_pipe_disconnected = 0xC00000B0;
+                constexpr ULONG status_pipe_closing = 0xC00000B1;
+                constexpr ULONG status_pipe_broken = 0xC000014B;
+                constexpr ULONG connected = 3;
+
+                // Native IO_STATUS_BLOCK layout, without bringing in the WDK headers.
+                struct native_io_status
+                {
+                    union { LONG status; PVOID pointer; };
+                    ULONG_PTR information;
+                } io{};
+                static_assert(offsetof(native_io_status, information) == sizeof(void*));
+                using apc_routine = void (NTAPI*)(PVOID, native_io_status*, ULONG);
+                using fs_control = LONG (NTAPI*)(HANDLE, HANDLE, apc_routine, PVOID,
+                    native_io_status*, ULONG, PVOID, ULONG, PVOID, ULONG);
+                struct native_entry
+                {
+                    fs_control call{};
+                    DWORD error{};
+                };
+                static const auto entry = []() noexcept -> native_entry
+                    {
+                        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+                        if (!ntdll)
+                            return { nullptr, GetLastError() };
+                        const auto address = GetProcAddress(ntdll, "NtFsControlFile");
+                        if (!address)
+                            return { nullptr, GetLastError() };
+                        return { reinterpret_cast<fs_control>(address), ERROR_SUCCESS };
+                    }();
+                const auto indeterminate = [](const char* operation, const char* kind, ULONG code) noexcept -> const char*
+                    {
+                        try
+                        {
+                            thread_local std::string reason;
+                            reason = std::format("indeterminate peer state ({} {} 0x{:08X})",
+                                operation, kind, code);
+                            return reason.c_str();
+                        }
+                        catch (...)
+                        {
+                            return "indeterminate peer state (diagnostic unavailable)";
+                        }
+                    };
+
+                if (!entry.call)
+                    return indeterminate("resolve NtFsControlFile", "Win32", entry.error);
+                unique_win_handle completion{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+                if (!completion.valid())
+                    return indeterminate("create peek event", "Win32", GetLastError());
+
                 struct peek_result
                 {
-                    DWORD state{};
-                    DWORD available{};
-                    DWORD messages{};
-                    DWORD message_bytes{};
+                    ULONG state{};
+                    ULONG available{};
+                    ULONG messages{};
+                    ULONG message_bytes{};
                     std::array<char, sizeof(std::uint64_t) + sizeof(std::uint32_t)> prefix{};
                 } result;
                 static_assert(sizeof(result) == 28);
-                OVERLAPPED io{};
-                if (!prepare(io))
-                    return "indeterminate peer state";
-                DWORD bytes{};
-                if (!DeviceIoControl(pipe_, fsctl_pipe_peek, nullptr, 0, &result, sizeof(result), nullptr, &io))
+                auto status = static_cast<ULONG>(entry.call(pipe_, completion.get(), nullptr,
+                    nullptr, &io, fsctl_pipe_peek, nullptr, 0, &result, sizeof(result)));
+                if (status == status_pending)
                 {
-                    const auto error = GetLastError();
-                    if (error == ERROR_IO_PENDING)
+                    const auto observed = WaitForSingleObject(completion.get(), 0);
+                    if (observed != WAIT_OBJECT_0)
                     {
-                        if (!HasOverlappedIoCompleted(&io))
-                        {
-                            retire(io);
-                            return "indeterminate peer state";
-                        }
+                        const auto wait_error = observed == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+                        // No other work is pending on this worker-owned handle. Refuse an
+                        // unresolved peek, but retain its buffer and status block through drain.
+                        CancelIoEx(pipe_, nullptr);
+                        if (WaitForSingleObject(completion.get(), INFINITE) != WAIT_OBJECT_0)
+                            std::terminate();
+                        if (observed == WAIT_FAILED)
+                            return indeterminate("wait for peek", "Win32", wait_error);
+                        return indeterminate("pending peek", "NTSTATUS", static_cast<ULONG>(io.status));
                     }
-                    else if (error != ERROR_MORE_DATA)
-                        return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA
-                            ? "closed peer" : "indeterminate peer state";
+                    status = static_cast<ULONG>(io.status);
                 }
 
-                if (!GetOverlappedResult(pipe_, &io, &bytes, FALSE))
-                {
-                    const auto error = GetLastError();
-                    if (error == ERROR_IO_INCOMPLETE)
-                        retire(io);
-                    if (error != ERROR_MORE_DATA)
-                        return "indeterminate peer state";
-                }
-                if (bytes < offsetof(peek_result, prefix))
-                    return "indeterminate peer state";
+                if (status == status_pipe_disconnected || status == status_pipe_closing || status == status_pipe_broken)
+                    return "closed peer";
+                if (status != 0 && status != status_buffer_overflow)
+                    return indeterminate("FSCTL_PIPE_PEEK", "NTSTATUS", status);
+                if (io.information < offsetof(peek_result, prefix) || io.information > sizeof(result))
+                    return indeterminate("FSCTL_PIPE_PEEK returned an invalid header length", "NTSTATUS", status);
                 if (result.state != connected)
                     return "closed peer";
                 if (!result.available)
                     return nullptr;
-                if (bytes == sizeof(result) && result.available == result.prefix.size())
+                if (io.information == sizeof(result) && result.available == result.prefix.size())
                 {
                     std::uint64_t frame_bytes{};
                     std::uint32_t id{};
