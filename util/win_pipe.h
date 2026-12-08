@@ -50,6 +50,7 @@
 #include <utility>
 #include <vector>
 #include <future>
+#include <functional>
 #include <thread>
 #include <chrono>
 #include <array>
@@ -611,6 +612,16 @@ namespace gb::yadro::util
 
     using iwinpipe_archive = gb::yadro::archive::archive<iwinpipe_stream, gb::yadro::archive::archive_format_t::custom>;
 
+    // Opt-in named transport control. The byte values are used by the shutdown CLI.
+    inline constexpr std::uint8_t pipe_shutdown_accepted = 1;
+    inline constexpr std::uint8_t pipe_shutdown_already_started = 2;
+    inline constexpr std::uint8_t pipe_shutdown_refused = 3;
+
+    struct acknowledged_pipe_shutdown
+    {
+        std::function<bool()> allow;
+    };
+
     struct winpipe_server_state
     {
         winpipe_server_state() : shutdown_event(CreateEvent(nullptr, TRUE, FALSE, nullptr))
@@ -619,15 +630,20 @@ namespace gb::yadro::util
                 throw util::exception_t("failed to create pipe shutdown event: ", GetLastError());
         }
 
-        void request_shutdown() noexcept
+        [[nodiscard]] bool latch_shutdown() noexcept
         {
             {
                 std::lock_guard lock{ active_connections_mutex };
+                if (shutdown)
+                    return false;
                 shutdown = true;
                 SetEvent(shutdown_event.get());
             }
             active_connections_changed.notify_all();
+            return true;
         }
+
+        void request_shutdown() noexcept { static_cast<void>(latch_shutdown()); }
 
         // This lock orders dispatch against the shutdown latch. Once it admits a handler, the
         // connection worker owns that call through the reply and is counted until it closes.
@@ -1187,27 +1203,53 @@ namespace gb::yadro::util
                         {
                             auto&& fn = std::get<1>(fn_tuple);
                             using lambda_type = std::remove_cvref_t<decltype(fn)>; // tuple
-                            using sent_t = std::expected< callable_return_t<lambda_type>, std::string>;
-
                             try
                             {
-                                auto params = receive_request<callable_pure_args_t<lambda_type>>();
-                                log("received parameters for function: ", fun_name);
-                                commit_request();
-
-                                if constexpr (std::is_void_v<callable_return_t<lambda_type>>)
+                                if constexpr (std::is_same_v<lambda_type, acknowledged_pipe_shutdown>)
                                 {
-                                    std::apply([&](auto&& ...args)
-                                        {
-                                            fn(std::move(args)...); // no response required
-                                        }, params);
-                                    send(sent_t{});
+                                    if (call_id != 0 || !receive_request_frame(_timeout_ms).empty())
+                                        throw request_cancelled{};
+                                    log("received parameters for function: ", fun_name);
+                                    // Only this registered control may answer after the latch.
+                                    // Incomplete reads still cancel. A write failure cannot undo
+                                    // an already accepted shutdown.
+                                    auto acknowledgment = pipe_shutdown_refused;
+                                    if (_state && (!fn.allow || fn.allow()))
+                                    {
+                                        acknowledgment = _state->latch_shutdown()
+                                            ? pipe_shutdown_accepted : pipe_shutdown_already_started;
+                                    }
+                                    log("decoded shutdown acknowledgment: ", static_cast<unsigned>(acknowledgment));
+                                    try
+                                    {
+                                        send(std::expected<std::uint8_t, std::string>{ acknowledgment });
+                                    }
+                                    catch (...)
+                                    {
+                                        throw request_cancelled{};
+                                    }
                                 }
                                 else
-                                    send(sent_t{ std::apply([&](auto&& ...args)
+                                {
+                                    using sent_t = std::expected<callable_return_t<lambda_type>, std::string>;
+                                    auto params = receive_request<callable_pure_args_t<lambda_type>>();
+                                    log("received parameters for function: ", fun_name);
+                                    commit_request();
+
+                                    if constexpr (std::is_void_v<callable_return_t<lambda_type>>)
                                     {
-                                        return fn(std::move(args)...);
-                                    }, params) });
+                                        std::apply([&](auto&& ...args)
+                                            {
+                                                fn(std::move(args)...); // no response required
+                                            }, params);
+                                        send(sent_t{});
+                                    }
+                                    else
+                                        send(sent_t{ std::apply([&](auto&& ...args)
+                                        {
+                                            return fn(std::move(args)...);
+                                        }, params) });
+                                }
                                 log("sent response from function: ", fun_name);
                             }
                             catch (const request_cancelled&)
@@ -1217,17 +1259,17 @@ namespace gb::yadro::util
                             catch (util::exception_t<>& e)
                             {
                                 log("exception: ", e.what());
-                                send(sent_t{ std::unexpected{e.what()} });
+                                send(std::expected<void, std::string>{ std::unexpected{e.what()} });
                             }
                             catch (std::exception& e)
                             {
                                 log("exception: ", e.what());
-                                send(sent_t{ std::unexpected{e.what()} });
+                                send(std::expected<void, std::string>{ std::unexpected{e.what()} });
                             }
                             catch (...)
                             {
                                 log("unknown exception");
-                                send(sent_t{ std::unexpected{std::string("unknown exception")} });
+                                send(std::expected<void, std::string>{ std::unexpected{std::string("unknown exception")} });
                             }
                         });
                 }
