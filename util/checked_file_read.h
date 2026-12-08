@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Gene Bushuyev. Boost Software License, Version 1.0.
 #pragma once
 
-#include "gbwin.h"
+#include "filesystem_path.h"
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -35,9 +35,11 @@ namespace gb::yadro::util {
         [[nodiscard]] const file_read_failure& detail() const noexcept { return failure_; }
     private:
         static std::string describe(const file_read_failure& failure) {
-            const auto utf8 = failure.path.generic_u8string();
+            const auto leaf = path_detail::display_path(failure.path);
+            if (!failure.native_error)
+                return "file open refused: invalid filesystem path: " + leaf;
             return std::string{"file "} + (failure.operation == file_read_operation::open ? "open" : "read")
-                + " failed: " + std::string{reinterpret_cast<const char*>(utf8.data()), utf8.size()}
+                + " failed: " + leaf
                 + " (" + failure.native_error.category().name() + " "
                 + std::to_string(failure.native_error.value()) + "): " + failure.native_error.message();
         }
@@ -62,10 +64,20 @@ namespace gb::yadro::util {
 
         class checked_read_buffer final : public std::streambuf {
         public:
-            explicit checked_read_buffer(const std::filesystem::path& path) : path_(path) {
+            explicit checked_read_buffer(const std::filesystem::path& path) : path_(path), fault_path_(path) {
                 if (read_fault) read_fault(path_, file_read_operation::open, 0);
 #if defined(GBWINDOWS)
-                handle_.reset(CreateFileW(path_.c_str(), GENERIC_READ,
+                std::filesystem::path native;
+                try {
+                    auto logical = path_detail::logical_for_io(path);
+                    native = native_file_path(logical);
+                    if (path.native().starts_with(L"\\\\?\\")) path_ = std::move(logical);
+                } catch (const path_detail::invalid_path&) {
+                    throw file_read_error{{path_, file_read_operation::open, {}}};
+                } catch (const std::system_error& e) {
+                    throw file_read_error{{path_, file_read_operation::open, e.code()}};
+                }
+                handle_.reset(CreateFileW(native.c_str(), GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
                 if (!handle_.valid()) {
@@ -99,7 +111,7 @@ namespace gb::yadro::util {
                 if (gptr() != egptr()) return traits_type::to_int_type(*gptr());
                 if (eof_) return traits_type::eof();
                 try {
-                    if (read_fault) read_fault(path_, file_read_operation::read, offset_);
+                    if (read_fault) read_fault(fault_path_, file_read_operation::read, offset_);
                     std::size_t count{};
 #if defined(GBWINDOWS)
                     DWORD received{};
@@ -131,7 +143,7 @@ namespace gb::yadro::util {
                 }
             }
         private:
-            std::filesystem::path path_;
+            std::filesystem::path path_, fault_path_;
 #if defined(GBWINDOWS)
             unique_win_handle handle_;
 #else

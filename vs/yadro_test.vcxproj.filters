@@ -9,6 +9,9 @@
     <ClCompile Include="..\test\checked_file_read_test.cpp">
       <Filter>test</Filter>
     </ClCompile>
+    <ClCompile Include="..\test\filesystem_path_test.cpp">
+      <Filter>test</Filter>
+    </ClCompile>
     <ClCompile Include="..\test\yadro_test.cpp">
       <Filter>test</Filter>
     </ClCompile>
@@ -42,6 +45,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\util\checked_file_read.h" />
+    <ClInclude Include="..\util\filesystem_path.h" />
     <ClInclude Include="..\container\gbdb_read_error.h" />
   </ItemGroup>
 </Project>

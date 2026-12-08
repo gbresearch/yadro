@@ -42,6 +42,7 @@
 #include <iostream>
 #include <type_traits>
 #include "misc.h"
+#include "filesystem_path.h"
 
 // log utilities
 namespace gb::yadro::util
@@ -122,7 +123,7 @@ namespace gb::yadro::util
         }
 
     private:
-        std::map<std::string, std::unique_ptr<std::ofstream>> _name_map; // {file_name, stream}
+        std::map<std::filesystem::path::string_type, std::unique_ptr<std::ofstream>> _name_map; // {file_name, stream}
         std::multimap<int, std::ostream*> _log_map; // { category, stream }
         int counter{0};
         mutable std::recursive_mutex _m;
@@ -195,20 +196,25 @@ namespace gb::yadro::util
             return *this;
         }
 
-        void add_stream(int cat, const std::string& file_name)
+        void add_stream(int cat, const std::filesystem::path& file_name)
         {
-            if (auto it = _name_map.find(file_name); it != _name_map.end())
+            if (auto it = _name_map.find(file_name.native()); it != _name_map.end())
             {
                 _log_map.insert({ cat, it->second.get() });
             }
             else
             {
-                auto ofs = std::make_unique<std::ofstream>(file_name);
+#if defined(GBWINDOWS)
+                const auto native = native_file_path(path_detail::logical_for_io(file_name));
+#else
+                const auto& native = file_name;
+#endif
+                auto ofs = std::make_unique<std::ofstream>(native);
                 if (!*ofs)
-                    throw std::runtime_error("failed to open log file: " + file_name);
+                    throw std::runtime_error("failed to open log file: " + path_detail::display_path(file_name));
 
                 _log_map.insert({ cat, ofs.get() });
-                _name_map[file_name] = std::move(ofs);
+                _name_map[file_name.native()] = std::move(ofs);
             }
         }
 
@@ -243,6 +249,12 @@ namespace gb::yadro::util
             logger& log;
 
             auto flush() const { log.flush(); }
+
+            auto& operator>>(const std::filesystem::path& name) const
+            {
+                log.add_stream(id, name);
+                return *this;
+            }
 
             template<class char_t>
             auto& operator>> (const char_t* name) const

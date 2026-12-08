@@ -133,6 +133,7 @@ LIB_SOURCES := \
 
 TEST_SOURCES := \
     test/checked_file_read_test.cpp \
+    test/filesystem_path_test.cpp \
     test/algorithm_test.cpp \
     test/archive_test.cpp \
     test/async_test.cpp \
