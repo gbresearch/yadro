@@ -141,8 +141,56 @@ namespace {
         gbassert(false, "joined extended path was admitted");
     }
 
+    GB_TEST(filesystem_path, ordinary_deep_calls_require_adapter) {
+        path_fixture f;
+        gbassert(f.root.native().size() < 120, "TEMP fixture root must be shorter than 120 UTF-16 units");
+        gbassert(!f.root.native().starts_with(L"\\\\?\\") && !f.root.native().starts_with(L"\\\\.\\"),
+            "TEMP control requires an ordinary path");
+        constexpr auto invalid_evidence = "host or exe is long-path aware; adapter evidence invalid";
+
+        auto dir = f.root / std::wstring(249 - f.root.native().size() - 1, L'd');
+        gbassert(dir.native().size() == 249);
+        const BOOL created = CreateDirectoryW(dir.c_str(), nullptr);
+        const DWORD dir_error = created ? ERROR_SUCCESS : GetLastError();
+        std::cout << "ordinary CreateDirectoryW (249 UTF-16 units): Win32 " << dir_error << '\n';
+        gbassert(!created, invalid_evidence);
+        gbassert(CreateDirectoryW(native_file_path(dir).c_str(), nullptr));
+
+        // Use the directory just created so both spellings address the same existing parent.
+        auto create_new = [](const fs::path& file) {
+            return CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        };
+        for (size_t length : {261u, 320u}) {
+            auto file = dir / std::wstring(length - dir.native().size() - 1, L'f');
+            gbassert(file.native().size() == length);
+            const HANDLE raw = create_new(file);
+            const DWORD file_error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            unique_win_handle ordinary(raw);
+            std::cout << "ordinary CreateFileW (" << length << " UTF-16 units): Win32 " << file_error << '\n';
+            gbassert(!ordinary.valid(), invalid_evidence);
+            unique_win_handle adapted(create_new(native_file_path(file)));
+            gbassert(adapted.valid());
+        }
+        f.finish();
+    }
+
+    GB_TEST(filesystem_path, reserved_device_stems_and_streams_are_refused) {
+        const fs::path base = LR"(C:\base)";
+        for (auto leaf : {L"NUL.txt", L"com1.json", L"COM\u00b9", L"CON .x", L"PRN.v2chart", L"file:stream"}) {
+            const auto input = (base / leaf).native();
+            const auto normalized = windows_oracle(input);
+            auto utf8 = [](const std::wstring& name) {
+                const auto bytes = fs::path(name).u8string();
+                return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            };
+            std::cout << "GetFullPathNameW(" << utf8(input) << ") = " << utf8(normalized) << '\n';
+            refused([&] { (void)logical_file_path(leaf, base); });
+        }
+    }
+
     GB_TEST(filesystem_path, directory_leaf_and_component_boundaries) {
         path_fixture f;
+        gbassert(f.root.native().size() < 120, "TEMP fixture root must be shorter than 120 UTF-16 units");
         for (size_t length : {247u, 248u, 249u}) {
             auto dir = f.root / std::wstring(length - f.root.native().size() - 1, L'd');
             gbassert(dir.native().size() == length);
