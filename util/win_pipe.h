@@ -1459,6 +1459,19 @@ namespace gb::yadro::util
         // Closes the listening instance; clients can no longer connect.
         void close() noexcept { _listening.reset(); }
 
+        // A busy dispatcher can refuse a client on the reserved listener and reuse that
+        // instance, preserving the name and the 255-instance limit at capacity.
+        void reuse_refused_instance(unique_win_handle pipe)
+        {
+            if (!DisconnectNamedPipe(pipe.get()))
+            {
+                const auto error = GetLastError();
+                if (error != ERROR_PIPE_NOT_CONNECTED && error != ERROR_NO_DATA)
+                    throw util::exception_t("failed to refuse client on the reserved pipe instance: ", error);
+            }
+            _listening = std::move(pipe);
+        }
+
         [[nodiscard]] HANDLE listening_handle() const noexcept { return _listening.get(); }
         [[nodiscard]] pipe_server_timeouts timeouts() const noexcept { return _timeouts; }
 
