@@ -913,31 +913,54 @@ namespace gb::yadro::util
             // Windows' default without SECURITY_SQOS_PRESENT is full impersonation
             const DWORD sqos_flags = options.allow_impersonation ? 0 : SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             using namespace std::chrono_literals;
-            auto attempt = 0u;
-            for (; _pipe == INVALID_HANDLE_VALUE && attempt < connection_attempts; ++attempt)
+            using clock = std::chrono::steady_clock;
+            const auto start = clock::now();
+            const auto deadline = start + 2000ms;
+            fast_random jitter{ GetCurrentThreadId() ^ static_cast<std::uint32_t>(start.time_since_epoch().count()) };
+            DWORD last_error = ERROR_FILE_NOT_FOUND;
+            unsigned attempt{};
+            while (connection_attempts != 0)
             {
-                if (attempt != 0)
-                    std::this_thread::sleep_for(10ms);
-
-                // wait upto 50ms for pipe instance to become available, exits immediately if no active server
-                if (WaitNamedPipe(pipename.c_str(), 50))
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - clock::now());
+                if (remaining <= 0ms)
+                    break;
+                ++attempt;
+                if (WaitNamedPipeW(pipename.c_str(), static_cast<DWORD>((std::min)(remaining, 50ms).count())))
                 {
-                    // try to grab a pipe, other client can frontrun, so CreateFile can fail
-                    _pipe = CreateFile(
-                        pipename.c_str(),
-                        pipe_client_access, // read, write data and attributes; not GENERIC_WRITE
-                        0,              // no sharing 
-                        nullptr,        // default security attributes
-                        OPEN_EXISTING,  // opens existing pipe 
-                        FILE_FLAG_OVERLAPPED | sqos_flags,
-                        nullptr);       // no template file 
+                    // Another client can take the instance between the wait and the open.
+                    _pipe = CreateFileW(pipename.c_str(), pipe_client_access, 0, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED | sqos_flags, nullptr);
+                    if (_pipe.valid())
+                    {
+                        if (clock::now() < deadline)
+                            break;
+                        _pipe.reset();
+                        last_error = ERROR_SEM_TIMEOUT;
+                        break;
+                    }
+                    last_error = GetLastError();
+                    if (last_error != ERROR_PIPE_BUSY)
+                        --connection_attempts;
+                }
+                else
+                {
+                    last_error = GetLastError();
+                    if (last_error != ERROR_SEM_TIMEOUT)
+                        --connection_attempts;
+                }
+                if (connection_attempts != 0)
+                {
+                    const auto delay = 10ms + std::chrono::milliseconds(jitter.next_range(11));
+                    std::this_thread::sleep_until((std::min)(deadline, clock::now() + delay));
                 }
             }
 
-            if (_pipe == INVALID_HANDLE_VALUE)
+            if (!_pipe.valid())
             {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start);
                 auto str_name = pipe_name_for_error(pipename);
-                auto error_string = util::to_string("\"", _client_name, "\": failed to open pipe: ", str_name, ": ", GetLastError());
+                auto error_string = util::to_string("\"", _client_name, "\": failed to open pipe: ", str_name,
+                    ": Win32 ", last_error, " after ", elapsed.count(), " ms (", attempt, " attempts)");
                 log(error_string);
                 throw util::exception_t(error_string);
             }
