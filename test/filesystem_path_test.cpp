@@ -30,7 +30,7 @@ namespace {
     }
 
     struct path_fixture {
-        fs::path parent = fs::temp_directory_path();
+        fs::path parent = [] { auto p = fs::temp_directory_path(); return p.has_filename() ? p : p.parent_path(); }();
         fs::path root;
         path_fixture() {
             static std::atomic<unsigned> serial{};
