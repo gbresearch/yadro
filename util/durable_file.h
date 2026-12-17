@@ -96,7 +96,7 @@
 // be removed at startup once no writer is running.
 
 #include "gberror.h"
-#include "gbwin.h"
+#include "filesystem_path.h"
 
 #include <algorithm>
 #include <array>
@@ -155,6 +155,19 @@ namespace gb::yadro::util
     namespace detail
     {
 #if defined(GBWINDOWS)
+        // Map adapter refusals into the existing pre-commit error contract.
+        inline std::filesystem::path durable_path(const std::filesystem::path& path, bool native) {
+            try {
+                auto logical = path_detail::logical_for_io(path);
+                return native ? native_file_path(logical) : logical;
+            } catch (const path_detail::invalid_path& e) {
+                throw file_io_error(std::string(e.what()) + ": " + path_detail::display_path(path),
+                    std::make_error_code(std::errc::invalid_argument));
+            } catch (const std::system_error& e) {
+                throw file_io_error(std::string(e.what()) + ": " + path_detail::display_path(path), e.code());
+            }
+        }
+
         using native_file_handle = HANDLE;
         using unique_file_handle = unique_win_handle;
         using os_error = DWORD;
@@ -218,6 +231,8 @@ namespace gb::yadro::util
         // consumed (reset) by the first operation it affects on this thread.
         struct replace_fault_injection
         {
+            // Refuse before rename as if the temp file could not be flushed.
+            os_error temp_flush_error = 0;
             // the flush that confirms a committed rename reports this error instead of its result
             os_error commit_flush_error = 0;
             // Windows: MoveFileExW succeeds, then is reported as failed with this error
@@ -487,7 +502,7 @@ namespace gb::yadro::util
                 return GetLastError();
 
             // a relative name would be resolved against the current directory, not the temp's
-            auto name = std::filesystem::absolute(target).wstring();
+            const auto& name = target.native(); // already fully qualified for FileRenameInfoEx
             auto name_bytes = name.size() * sizeof(wchar_t);
             std::vector<std::byte> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
             auto info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
@@ -590,7 +605,8 @@ namespace gb::yadro::util
                 for (int attempt = 1; ; ++attempt) {
                     _path = temp_sibling_path(target);
 #if defined(GBWINDOWS)
-                    _handle = unique_win_handle{ CreateFileW(_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                    _native_temp = durable_path(_path, true);
+                    _handle = unique_win_handle{ CreateFileW(_native_temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL, nullptr) };
                     if (_handle.valid())
                         break;
@@ -616,7 +632,7 @@ namespace gb::yadro::util
                 _handle.reset();
                 if (!_installed && _remove_on_failure) {
 #if defined(GBWINDOWS)
-                    DeleteFileW(_path.c_str());
+                    DeleteFileW(_native_temp.c_str());
 #else
                     ::unlink(_path.c_str());
 #endif
@@ -632,8 +648,11 @@ namespace gb::yadro::util
             void install(const std::filesystem::path& target, std::chrono::milliseconds sharing_retry_timeout)
             {
 #if defined(GBWINDOWS)
-                if (auto error = flush_file(handle()))
-                    throw_file_io_error(error, "atomic_replace_file: FlushFileBuffers", _path);
+                const auto native_target = durable_path(target, true);
+                auto temp_error = std::exchange(replace_faults.temp_flush_error, os_error{});
+                if (!temp_error) temp_error = flush_file(handle());
+                if (temp_error)
+                    throw_file_io_error(temp_error, "atomic_replace_file: FlushFileBuffers", _path);
                 // needed to recognize the file at target if MoveFileExW fails after renaming it;
                 // without it a successful move is still fine, but a failed one becomes unknown
                 std::optional<file_identity> temp_identity;
@@ -647,7 +666,7 @@ namespace gb::yadro::util
                 auto deadline = std::chrono::steady_clock::now() + sharing_retry_timeout;
                 for (;;) {
                     os_error error = 0;
-                    if (MoveFileExW(_path.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    if (MoveFileExW(_native_temp.c_str(), native_target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                         error = std::exchange(replace_faults.move_error_after_rename, os_error{});
                     else
                         error = GetLastError();
@@ -660,7 +679,7 @@ namespace gb::yadro::util
                         hook(_path);
 
                     os_error identity_error = 0;
-                    switch (classify_failed_move(target, temp_identity, temp_identity_error, identity_error)) {
+                    switch (classify_failed_move(native_target, temp_identity, temp_identity_error, identity_error)) {
                     case move_outcome::committed:
                         _installed = true;
                         throw_file_io_error<replace_not_durable_error>(error,
@@ -679,7 +698,7 @@ namespace gb::yadro::util
                     if (error == ERROR_ACCESS_DENIED) {
                         // MoveFileExW will not replace an open target even if it is shared for delete
                         os_error flush_error = 0;
-                        auto fallback = rename_replace_posix_semantics(_path, target, flush_error);
+                        auto fallback = rename_replace_posix_semantics(_native_temp, native_target, flush_error);
                         if (fallback == 0) {
                             _installed = true;
                             if (auto confirm = commit_flush_result(flush_error))
@@ -715,6 +734,9 @@ namespace gb::yadro::util
 
         private:
             std::filesystem::path _path;
+#if defined(GBWINDOWS)
+            std::filesystem::path _native_temp;
+#endif
             unique_file_handle _handle;
             bool _remove_on_failure;
             bool _installed = false;
@@ -749,7 +771,12 @@ namespace gb::yadro::util
         requires std::invocable<Writer&, std::ostream&>
     void atomic_replace_file(const std::filesystem::path& file, Writer&& writer, const atomic_replace_options& options = {})
     {
-        detail::temp_replacement temp(file, options.remove_temp_on_failure);
+#if defined(GBWINDOWS)
+        const auto target = detail::durable_path(file, false);
+#else
+        const auto& target = file;
+#endif
+        detail::temp_replacement temp(target, options.remove_temp_on_failure);
         {
             detail::file_streambuf buffer(temp.handle());
             std::ostream out(&buffer);
@@ -759,9 +786,9 @@ namespace gb::yadro::util
                 detail::throw_file_io_error(error, "atomic_replace_file: write", temp.path());
             if (!out)
                 detail::throw_file_usage_error("atomic_replace_file: the writer left the stream in a failed state",
-                    std::errc::io_error, file);
+                    std::errc::io_error, target);
         }
-        temp.install(file, options.sharing_retry_timeout);
+        temp.install(target, options.sharing_retry_timeout);
     }
 
     inline void atomic_replace_file(const std::filesystem::path& file, std::span<const std::byte> bytes,
@@ -803,15 +830,20 @@ namespace gb::yadro::util
         append_only_file() noexcept = default;
 
         explicit append_only_file(const std::filesystem::path& file, open_mode mode = open_mode::open_or_create)
+#if defined(GBWINDOWS)
+            : _path(detail::durable_path(file, false)), _supplied_path(file)
+#else
             : _path(file)
+#endif
         {
 #if defined(GBWINDOWS)
             auto disposition = mode == open_mode::open_or_create ? OPEN_ALWAYS
                 : mode == open_mode::open_existing ? OPEN_EXISTING : CREATE_NEW;
-            _handle = unique_win_handle{ CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            const auto native = detail::durable_path(_path, true);
+            _handle = unique_win_handle{ CreateFileW(native.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                 static_cast<DWORD>(disposition), FILE_ATTRIBUTE_NORMAL, nullptr) };
             if (!_handle.valid())
-                detail::throw_file_io_error(GetLastError(), "append_only_file: CreateFileW", file);
+                detail::throw_file_io_error(GetLastError(), "append_only_file: CreateFileW", _path);
 #else
             auto created = false;
             if (mode != open_mode::open_existing) {
@@ -829,14 +861,20 @@ namespace gb::yadro::util
                 detail::throw_file_io_error(error, "append_only_file: fsync(directory)", file.parent_path());
 #endif
             if (auto error = detail::file_size(_handle.get(), _size))
-                detail::throw_file_io_error(error, "append_only_file: file size", file);
+                detail::throw_file_io_error(error, "append_only_file: file size", _path);
         }
 
         append_only_file(append_only_file&&) noexcept = default;
         auto operator=(append_only_file&&) noexcept -> append_only_file& = default;
 
         [[nodiscard]] auto is_open() const noexcept { return _handle.valid(); }
-        [[nodiscard]] auto&& path() const noexcept { return _path; }
+        [[nodiscard]] const std::filesystem::path& path() const noexcept {
+#if defined(GBWINDOWS)
+            return _supplied_path;
+#else
+            return _path;
+#endif
+        }
 
         // bytes in the file: its size when opened plus everything appended, less any truncation
         [[nodiscard]] auto size() const noexcept { return _size; }
@@ -901,6 +939,9 @@ namespace gb::yadro::util
         }
 
         std::filesystem::path _path;
+#if defined(GBWINDOWS)
+        std::filesystem::path _supplied_path; // path() preserves the caller's spelling
+#endif
         detail::unique_file_handle _handle;
         std::uint64_t _size = 0;
     };

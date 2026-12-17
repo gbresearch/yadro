@@ -194,6 +194,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\test\checked_file_read_test.cpp" />
+    <ClCompile Include="..\test\filesystem_path_test.cpp" />
     <ClCompile Include="..\test\algorithm_test.cpp" />
     <ClCompile Include="..\test\archive_test.cpp" />
     <ClCompile Include="..\test\async_test.cpp" />
@@ -207,6 +208,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\util\checked_file_read.h" />
+    <ClInclude Include="..\util\filesystem_path.h" />
     <ClInclude Include="..\container\gbdb_read_error.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
