@@ -18,10 +18,11 @@ namespace {
     using namespace gb::yadro::container;
     using namespace gb::yadro::util;
     struct fixture {
+        fs::path parent = [] { auto p = fs::temp_directory_path(); return p.has_filename() ? p : p.parent_path(); }();
         fs::path root;
         fixture() {
             static std::atomic<unsigned> counter{};
-            root = fs::temp_directory_path() / ("yadro_checked_read_" + std::to_string(
+            root = parent / ("yadro_checked_read_" + std::to_string(
 #if defined(GBWINDOWS)
                 GetCurrentProcessId()
 #else
@@ -32,7 +33,7 @@ namespace {
         }
         ~fixture() {
             std::error_code ec;
-            if (root.parent_path() == fs::temp_directory_path()) fs::remove_all(root, ec);
+            if (root.parent_path() == parent) fs::remove_all(root, ec);
         }
         fs::path file(std::string_view name) const { return root / name; }
     };
