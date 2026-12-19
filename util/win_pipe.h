@@ -50,6 +50,7 @@
 #include <utility>
 #include <vector>
 #include <future>
+#include <functional>
 #include <thread>
 #include <chrono>
 #include <array>
@@ -69,6 +70,8 @@ namespace gb::yadro::util
 {
     struct owinpipe_stream;
     struct iwinpipe_stream;
+
+    inline constexpr DWORD pipe_io_timeout_ms = 30'000;
 
     //----------------------------------------------------------------------------------------------
     // Security of server pipe instances.
@@ -137,6 +140,10 @@ namespace gb::yadro::util
         // Opt-out of FILE_FLAG_FIRST_PIPE_INSTANCE, for a deployment that deliberately runs several
         // independent server processes on one pipe name.
         bool first_pipe_instance = true;
+        // Server-side only. Idle applies to the first frame's length header, before a call ID
+        // is assembled. The other reads and writes use the regular per-I/O timeout.
+        std::chrono::milliseconds server_idle_timeout{ pipe_io_timeout_ms };
+        std::chrono::milliseconds server_io_timeout{ pipe_io_timeout_ms };
     };
 
     // Rights a winpipe_client_t requests: read, write data, and write attributes (for
@@ -226,7 +233,6 @@ namespace gb::yadro::util
     inline constexpr auto max_pipe_frame_size = 16ull * 1024 * 1024;
     inline constexpr auto max_pipe_instances = 255u;
     inline constexpr auto max_pending_pipe_connections = max_pipe_instances - 1u;
-    inline constexpr DWORD pipe_io_timeout_ms = 30'000;
     inline constexpr std::uint32_t server_disconnect = static_cast<std::uint32_t>(-1);
     inline constexpr std::uint32_t server_shutdown = static_cast<std::uint32_t>(-2);
     inline constexpr auto pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
@@ -251,6 +257,20 @@ namespace gb::yadro::util
             throw util::exception_t("failed to create pipe event: ", GetLastError());
         return event;
     }
+
+    struct pipe_server_timeouts
+    {
+        DWORD idle_ms;
+        DWORD io_ms;
+
+        explicit pipe_server_timeouts(const pipe_server_options& options)
+            : idle_ms(pipe_timeout_milliseconds(options.server_idle_timeout)),
+              io_ms(pipe_timeout_milliseconds(options.server_io_timeout))
+        {
+            if (idle_ms == 0 || io_ms == 0 || idle_ms == INFINITE || io_ms == INFINITE)
+                throw util::exception_t("server pipe timeouts must be positive and finite");
+        }
+    };
 
     //----------------------------------------------------------------------------------------------
     struct local_free_deleter
@@ -592,6 +612,16 @@ namespace gb::yadro::util
 
     using iwinpipe_archive = gb::yadro::archive::archive<iwinpipe_stream, gb::yadro::archive::archive_format_t::custom>;
 
+    // Opt-in named transport control. The byte values are used by the shutdown CLI.
+    inline constexpr std::uint8_t pipe_shutdown_accepted = 1;
+    inline constexpr std::uint8_t pipe_shutdown_already_started = 2;
+    inline constexpr std::uint8_t pipe_shutdown_refused = 3;
+
+    struct acknowledged_pipe_shutdown
+    {
+        std::function<bool()> allow;
+    };
+
     struct winpipe_server_state
     {
         winpipe_server_state() : shutdown_event(CreateEvent(nullptr, TRUE, FALSE, nullptr))
@@ -600,11 +630,35 @@ namespace gb::yadro::util
                 throw util::exception_t("failed to create pipe shutdown event: ", GetLastError());
         }
 
-        void request_shutdown() noexcept
+        [[nodiscard]] bool latch_shutdown() noexcept
         {
-            shutdown = true;
-            if (shutdown_event.valid())
+            {
+                std::lock_guard lock{ active_connections_mutex };
+                if (shutdown)
+                    return false;
+                shutdown = true;
                 SetEvent(shutdown_event.get());
+            }
+            active_connections_changed.notify_all();
+            return true;
+        }
+
+        void request_shutdown() noexcept { static_cast<void>(latch_shutdown()); }
+
+        // This lock orders dispatch against the shutdown latch. Once it admits a handler, the
+        // connection worker owns that call through the reply and is counted until it closes.
+        [[nodiscard]] bool try_commit_request()
+        {
+            std::lock_guard lock{ active_connections_mutex };
+            return !shutdown;
+        }
+
+        void connection_finished()
+        {
+            {
+                std::lock_guard lock{ active_connections_mutex };
+                --active_connections;
+            }
             active_connections_changed.notify_all();
         }
 
@@ -754,6 +808,35 @@ namespace gb::yadro::util
         auto get_handle() const { return _pipe.get(); }
 
     protected:
+        std::vector<char> receive_frame_using(DWORD header_timeout_ms, auto&& read) const
+        {
+            std::uint64_t frame_size{};
+            read(reinterpret_cast<char*>(&frame_size), sizeof(frame_size), header_timeout_ms);
+
+            validate_pipe_frame_size(frame_size);
+
+            std::vector<char> frame(static_cast<std::size_t>(frame_size));
+            if (!frame.empty())
+                read(frame.data(), static_cast<std::streamsize>(frame.size()), _timeout_ms);
+
+            if (_log_send_receive)
+                log("received: ", frame_size, " bytes");
+
+            return frame;
+        }
+
+        std::vector<char> receive_frame_with_header_timeout(DWORD header_timeout_ms) const
+        {
+            const auto event = io_event();
+            return receive_frame_using(header_timeout_ms, [&](char* data, std::streamsize size, DWORD timeout)
+                {
+                    iwinpipe_stream stream{ _pipe, timeout, event };
+                    stream.read(data, size);
+                });
+        }
+
+        [[nodiscard]] HANDLE server_read_event() const { return io_event(); }
+
         unique_win_handle _pipe;
         std::shared_ptr<util::logger> _log;
         DWORD _timeout_ms = pipe_io_timeout_ms;
@@ -781,20 +864,7 @@ namespace gb::yadro::util
 
         std::vector<char> receive_frame() const
         {
-            iwinpipe_stream stream{ _pipe, _timeout_ms, io_event() };
-            std::uint64_t frame_size{};
-            stream.read(reinterpret_cast<char*>(&frame_size), sizeof(frame_size));
-
-            validate_pipe_frame_size(frame_size);
-
-            std::vector<char> frame(static_cast<std::size_t>(frame_size));
-            if (!frame.empty())
-                stream.read(frame.data(), static_cast<std::streamsize>(frame.size()));
-
-            if (_log_send_receive)
-                log("received: ", frame_size, " bytes");
-
-            return frame;
+            return receive_frame_with_header_timeout(_timeout_ms);
         }
 
         bool _log_send_receive = false;
@@ -843,31 +913,54 @@ namespace gb::yadro::util
             // Windows' default without SECURITY_SQOS_PRESENT is full impersonation
             const DWORD sqos_flags = options.allow_impersonation ? 0 : SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             using namespace std::chrono_literals;
-            auto attempt = 0u;
-            for (; _pipe == INVALID_HANDLE_VALUE && attempt < connection_attempts; ++attempt)
+            using clock = std::chrono::steady_clock;
+            const auto start = clock::now();
+            const auto deadline = start + 2000ms;
+            fast_random jitter{ GetCurrentThreadId() ^ static_cast<std::uint32_t>(start.time_since_epoch().count()) };
+            DWORD last_error = ERROR_FILE_NOT_FOUND;
+            unsigned attempt{};
+            while (connection_attempts != 0)
             {
-                if (attempt != 0)
-                    std::this_thread::sleep_for(10ms);
-
-                // wait upto 50ms for pipe instance to become available, exits immediately if no active server
-                if (WaitNamedPipe(pipename.c_str(), 50))
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - clock::now());
+                if (remaining <= 0ms)
+                    break;
+                ++attempt;
+                if (WaitNamedPipeW(pipename.c_str(), static_cast<DWORD>((std::min)(remaining, 50ms).count())))
                 {
-                    // try to grab a pipe, other client can frontrun, so CreateFile can fail
-                    _pipe = CreateFile(
-                        pipename.c_str(),
-                        pipe_client_access, // read, write data and attributes; not GENERIC_WRITE
-                        0,              // no sharing 
-                        nullptr,        // default security attributes
-                        OPEN_EXISTING,  // opens existing pipe 
-                        FILE_FLAG_OVERLAPPED | sqos_flags,
-                        nullptr);       // no template file 
+                    // Another client can take the instance between the wait and the open.
+                    _pipe = CreateFileW(pipename.c_str(), pipe_client_access, 0, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED | sqos_flags, nullptr);
+                    if (_pipe.valid())
+                    {
+                        if (clock::now() < deadline)
+                            break;
+                        _pipe.reset();
+                        last_error = ERROR_SEM_TIMEOUT;
+                        break;
+                    }
+                    last_error = GetLastError();
+                    if (last_error != ERROR_PIPE_BUSY)
+                        --connection_attempts;
+                }
+                else
+                {
+                    last_error = GetLastError();
+                    if (last_error != ERROR_SEM_TIMEOUT)
+                        --connection_attempts;
+                }
+                if (connection_attempts != 0)
+                {
+                    const auto delay = 10ms + std::chrono::milliseconds(jitter.next_range(11));
+                    std::this_thread::sleep_until((std::min)(deadline, clock::now() + delay));
                 }
             }
 
-            if (_pipe == INVALID_HANDLE_VALUE)
+            if (!_pipe.valid())
             {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start);
                 auto str_name = pipe_name_for_error(pipename);
-                auto error_string = util::to_string("\"", _client_name, "\": failed to open pipe: ", str_name, ": ", GetLastError());
+                auto error_string = util::to_string("\"", _client_name, "\": failed to open pipe: ", str_name,
+                    ": Win32 ", last_error, " after ", elapsed.count(), " ms (", attempt, " attempts)");
                 log(error_string);
                 throw util::exception_t(error_string);
             }
@@ -985,7 +1078,9 @@ namespace gb::yadro::util
         // secured per options, see pipe_server_options
         winpipe_server_t(const std::wstring& pipename, const pipe_server_options& options, auto&& ...log_args);
 
-        winpipe_server_t(winpipe_server_t&& other) : winpipe_base_t(static_cast<winpipe_base_t&&>(other)) {}
+        winpipe_server_t(winpipe_server_t&& other)
+            : winpipe_base_t(static_cast<winpipe_base_t&&>(other)),
+              _idle_timeout_ms(other._idle_timeout_ms), _state(std::move(other._state)) {}
         
         ~winpipe_server_t() noexcept
         {
@@ -994,7 +1089,10 @@ namespace gb::yadro::util
 
             if (_pipe.valid())
             {
-                DisconnectNamedPipe(_pipe);
+                // During drain, close the instance without discarding unread reply bytes.
+                // DisconnectNamedPipe discards them, and flushing could wait on the peer.
+                if (!_state || !_state->shutdown)
+                    DisconnectNamedPipe(_pipe);
                 _pipe.reset();
             }
         }
@@ -1012,7 +1110,7 @@ namespace gb::yadro::util
 
             for (;;)
             {
-                auto fun_index = receive<std::uint32_t>();
+                auto fun_index = receive_request<std::uint32_t>(_idle_timeout_ms);
 
                 if (fun_index == server_shutdown)
                 {
@@ -1040,9 +1138,10 @@ namespace gb::yadro::util
                     [&](auto&& fn)
                     {
                         using lambda_type = std::remove_cvref_t<decltype(fn)>; // tuple
-                        auto params = receive<callable_pure_args_t<lambda_type>>();
+                        auto params = receive_request<callable_pure_args_t<lambda_type>>();
                         log("received parameters for function: ", fun_index);
                         using sent_t = std::expected< callable_return_t<lambda_type>, std::string>;
+                        commit_request();
 
                         try
                         {
@@ -1092,7 +1191,7 @@ namespace gb::yadro::util
             auto tuple_functions = std::forward_as_tuple(functions...);
             for (;;)
             {
-                auto call_id = receive<std::uint32_t>();
+                auto call_id = receive_request<std::uint32_t>(_idle_timeout_ms);
 
                 if (call_id == server_shutdown)
                 {
@@ -1106,14 +1205,15 @@ namespace gb::yadro::util
                     return 0;
                 }
 
-                auto fun_name = receive<std::string>();
+                auto fun_name = receive_request<std::string>();
                 log("client requested function: ", fun_name);
 
                 if (!tuple_any(tuple_functions, [&](auto&& fun_tup) { return std::get<0>(fun_tup) == fun_name; }))
                 {
                     auto message = std::format("unknown pipe function: {}", fun_name);
                     log("error: ", message);
-                    discard_receive_frame();
+                    static_cast<void>(receive_request_frame(_timeout_ms));
+                    commit_request();
                     send(std::expected<void, std::string>{ std::unexpected{std::move(message)} });
                     continue;
                 }
@@ -1126,44 +1226,79 @@ namespace gb::yadro::util
                         {
                             auto&& fn = std::get<1>(fn_tuple);
                             using lambda_type = std::remove_cvref_t<decltype(fn)>; // tuple
-                            using sent_t = std::expected< callable_return_t<lambda_type>, std::string>;
-
                             try
                             {
-                                auto params = receive<callable_pure_args_t<lambda_type>>();
-                                log("received parameters for function: ", fun_name);
-
-                                if constexpr (std::is_void_v<callable_return_t<lambda_type>>)
+                                if constexpr (std::is_same_v<lambda_type, acknowledged_pipe_shutdown>)
                                 {
-                                    std::apply([&](auto&& ...args)
-                                        {
-                                            fn(std::move(args)...); // no response required
-                                        }, params);
-                                    send(sent_t{});
+                                    if (call_id != 0 || !receive_request_frame(_timeout_ms).empty())
+                                        throw request_cancelled{};
+                                    log("received parameters for function: ", fun_name);
+                                    // Only this registered control may answer after the latch.
+                                    // Incomplete reads still cancel. A write failure cannot undo
+                                    // an already accepted shutdown.
+                                    auto acknowledgment = pipe_shutdown_refused;
+                                    if (_state && (!fn.allow || fn.allow()))
+                                    {
+                                        acknowledgment = _state->latch_shutdown()
+                                            ? pipe_shutdown_accepted : pipe_shutdown_already_started;
+                                    }
+                                    log("decoded shutdown acknowledgment: ", static_cast<unsigned>(acknowledgment));
+                                    try
+                                    {
+                                        send(std::expected<std::uint8_t, std::string>{ acknowledgment });
+                                    }
+                                    catch (...)
+                                    {
+                                        throw request_cancelled{};
+                                    }
                                 }
                                 else
-                                    send(sent_t{ std::apply([&](auto&& ...args)
+                                {
+                                    using sent_t = std::expected<callable_return_t<lambda_type>, std::string>;
+                                    auto params = receive_request<callable_pure_args_t<lambda_type>>();
+                                    log("received parameters for function: ", fun_name);
+                                    commit_request();
+
+                                    if constexpr (std::is_void_v<callable_return_t<lambda_type>>)
                                     {
-                                        return fn(std::move(args)...);
-                                    }, params) });
+                                        std::apply([&](auto&& ...args)
+                                            {
+                                                fn(std::move(args)...); // no response required
+                                            }, params);
+                                        send(sent_t{});
+                                    }
+                                    else
+                                        send(sent_t{ std::apply([&](auto&& ...args)
+                                        {
+                                            return fn(std::move(args)...);
+                                        }, params) });
+                                }
                                 log("sent response from function: ", fun_name);
+                            }
+                            catch (const request_cancelled&)
+                            {
+                                throw;
                             }
                             catch (util::exception_t<>& e)
                             {
                                 log("exception: ", e.what());
-                                send(sent_t{ std::unexpected{e.what()} });
+                                send(std::expected<void, std::string>{ std::unexpected{e.what()} });
                             }
                             catch (std::exception& e)
                             {
                                 log("exception: ", e.what());
-                                send(sent_t{ std::unexpected{e.what()} });
+                                send(std::expected<void, std::string>{ std::unexpected{e.what()} });
                             }
                             catch (...)
                             {
                                 log("unknown exception");
-                                send(sent_t{ std::unexpected{std::string("unknown exception")} });
+                                send(std::expected<void, std::string>{ std::unexpected{std::string("unknown exception")} });
                             }
                         });
+                }
+                catch (const request_cancelled&)
+                {
+                    return 0;
                 }
                 catch (util::exception_t<>& e)
                 {
@@ -1194,12 +1329,106 @@ namespace gb::yadro::util
         static std::optional<winpipe_server_t> accept(pipe_listener_t& listener, HANDLE shutdown_event,
             std::shared_ptr<util::logger> log = nullptr);
 
+        static std::optional<winpipe_server_t> accept_for_server(pipe_listener_t& listener,
+            const std::shared_ptr<winpipe_server_state>& state, std::shared_ptr<util::logger> log);
+
     private:
-        winpipe_server_t(unique_win_handle pipe, std::shared_ptr<util::logger> log)
+        struct request_cancelled {};
+
+        void commit_request() const
+        {
+            if (_state && !_state->try_commit_request())
+                throw request_cancelled{};
+        }
+
+        // Only the multi-instance server uses cancellable reads. Client streams and the
+        // single-instance server's reads keep their existing timeout behavior.
+        void read_until_shutdown(char* data, std::streamsize size, DWORD timeout, HANDLE event) const
+        {
+            while (size > 0)
+            {
+                if (_state->shutdown)
+                    throw request_cancelled{};
+
+                const auto chunk = static_cast<DWORD>(std::min<std::streamsize>(size, pipe_chunk_size));
+                if (!ResetEvent(event))
+                    throw util::exception_t("server pipe read event reset failed: ", GetLastError());
+
+                OVERLAPPED operation{};
+                operation.hEvent = event;
+                DWORD transferred{};
+                if (!ReadFile(_pipe.get(), data, chunk, nullptr, &operation))
+                {
+                    const auto error = GetLastError();
+                    if (error != ERROR_IO_PENDING)
+                        throw util::exception_t("server pipe read failed: ", error);
+
+                    // Prefer the shutdown signal when both events become ready. Even if the read
+                    // won the race, reap its completion before either stack storage or buffer dies.
+                    const HANDLE events[]{ _state->shutdown_event.get(), event };
+                    const auto waited = WaitForMultipleObjects(2, events, FALSE, timeout);
+                    if (waited != WAIT_OBJECT_0 + 1)
+                    {
+                        const auto wait_error = waited == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+                        CancelIoEx(_pipe.get(), &operation);
+                        // ERROR_NOT_FOUND from CancelIoEx means completion may already have won.
+                        // This still observes the terminal result of the same operation.
+                        static_cast<void>(GetOverlappedResult(_pipe.get(), &operation, &transferred, TRUE));
+                        if (waited == WAIT_OBJECT_0)
+                            throw request_cancelled{};
+                        if (waited == WAIT_TIMEOUT)
+                            throw util::exception_t(std::format("server pipe read timed out after {} ms", timeout));
+                        throw util::exception_t("server pipe read wait failed: ", wait_error);
+                    }
+                }
+
+                if (!GetOverlappedResult(_pipe.get(), &operation, &transferred, FALSE))
+                    throw util::exception_t("server pipe read completion failed: ", GetLastError());
+                if (_state->shutdown)
+                    throw request_cancelled{};
+                if (transferred == 0)
+                    throw util::exception_t("server pipe read returned no bytes");
+                data += transferred;
+                size -= transferred;
+            }
+        }
+
+        std::vector<char> receive_request_frame(DWORD header_timeout) const
+        {
+            if (!_state)
+                return receive_frame_with_header_timeout(header_timeout);
+
+            const auto event = server_read_event();
+            return receive_frame_using(header_timeout, [&](char* data, std::streamsize size, DWORD timeout)
+                { read_until_shutdown(data, size, timeout, event); });
+        }
+
+        template<class T>
+        T receive_request() const
+        {
+            return receive_request<T>(_timeout_ms);
+        }
+
+        template<class T>
+        T receive_request(DWORD header_timeout) const
+        {
+            archive::imem_archive<> input{ receive_request_frame(header_timeout) };
+            T value;
+            input(value);
+            return value;
+        }
+
+        winpipe_server_t(unique_win_handle pipe, std::shared_ptr<util::logger> log,
+            pipe_server_timeouts timeouts)
             : winpipe_base_t(std::move(log))
+            , _idle_timeout_ms(timeouts.idle_ms)
         {
             _pipe = std::move(pipe);
+            _timeout_ms = timeouts.io_ms;
         }
+
+        DWORD _idle_timeout_ms = pipe_io_timeout_ms;
+        std::shared_ptr<winpipe_server_state> _state;
     };
 
     inline auto run_pipe_functions(winpipe_server_t& server, auto& functions)
@@ -1223,7 +1452,8 @@ namespace gb::yadro::util
     {
         explicit pipe_listener_t(std::wstring pipename, const pipe_server_options& options = {}, std::shared_ptr<util::logger> log = nullptr)
             : _pipename(std::move(pipename)), _security(options), _pipe_mode(server_pipe_mode(options)),
-            _first_instance_pending(options.first_pipe_instance), _log(std::move(log))
+            _first_instance_pending(options.first_pipe_instance), _log(std::move(log)),
+            _timeouts(options)
         {}
 
         pipe_listener_t(const pipe_listener_t&) = delete;
@@ -1252,7 +1482,21 @@ namespace gb::yadro::util
         // Closes the listening instance; clients can no longer connect.
         void close() noexcept { _listening.reset(); }
 
+        // A busy dispatcher can refuse a client on the reserved listener and reuse that
+        // instance, preserving the name and the 255-instance limit at capacity.
+        void reuse_refused_instance(unique_win_handle pipe)
+        {
+            if (!DisconnectNamedPipe(pipe.get()))
+            {
+                const auto error = GetLastError();
+                if (error != ERROR_PIPE_NOT_CONNECTED && error != ERROR_NO_DATA)
+                    throw util::exception_t("failed to refuse client on the reserved pipe instance: ", error);
+            }
+            _listening = std::move(pipe);
+        }
+
         [[nodiscard]] HANDLE listening_handle() const noexcept { return _listening.get(); }
+        [[nodiscard]] pipe_server_timeouts timeouts() const noexcept { return _timeouts; }
 
     private:
         void log_pipe(HANDLE pipe, auto&&... args) const
@@ -1295,6 +1539,7 @@ namespace gb::yadro::util
         DWORD _pipe_mode;
         bool _first_instance_pending;
         std::shared_ptr<util::logger> _log;
+        pipe_server_timeouts _timeouts;
         unique_win_handle _listening;
     };
 
@@ -1447,6 +1692,8 @@ namespace gb::yadro::util
         : winpipe_base_t(std::forward<decltype(log_args)>(log_args)...)
     {
         pipe_listener_t listener{ pipename, options, _log };
+        _idle_timeout_ms = listener.timeouts().idle_ms;
+        _timeout_ms = listener.timeouts().io_ms;
         auto connected_pipe = listener.accept(nullptr);
         if (!connected_pipe)
             throw util::exception_t("pipe connection was cancelled without a shutdown event");
@@ -1465,7 +1712,7 @@ namespace gb::yadro::util
         if (!connected_pipe)
             return std::nullopt;
 
-        return winpipe_server_t{ std::move(*connected_pipe), std::move(log) };
+        return winpipe_server_t{ std::move(*connected_pipe), std::move(log), listener.timeouts() };
     }
 
     inline std::optional<winpipe_server_t> winpipe_server_t::accept(pipe_listener_t& listener, HANDLE shutdown_event,
@@ -1477,7 +1724,16 @@ namespace gb::yadro::util
 
         // publish the next instance while this connection still holds the pipe name
         listener.prepare();
-        return winpipe_server_t{ std::move(*connected_pipe), std::move(log) };
+        return winpipe_server_t{ std::move(*connected_pipe), std::move(log), listener.timeouts() };
+    }
+
+    inline std::optional<winpipe_server_t> winpipe_server_t::accept_for_server(pipe_listener_t& listener,
+        const std::shared_ptr<winpipe_server_state>& state, std::shared_ptr<util::logger> log)
+    {
+        auto server = accept(listener, state->shutdown_event.get(), std::move(log));
+        if (server)
+            server->_state = state;
+        return server;
     }
 
     //----------------------------------------------------------------------------------------------
@@ -1563,65 +1819,71 @@ namespace gb::yadro::util
             auto functions = std::make_shared<std::tuple<std::decay_t<Fn>...>>(std::forward<Fn>(fn)...);
             pipe_listener_t listener{ pipename, options, log };
 
-            while (!state->shutdown)
-            {
+            const auto close_and_drain = [&]
                 {
+                    listener.close();
                     std::unique_lock lock{ state->active_connections_mutex };
-                    state->active_connections_changed.wait(lock, [&] {
-                        return state->shutdown || state->active_connections < max_pending_pipe_connections;
-                        });
+                    state->active_connections_changed.wait(lock, [&] { return state->active_connections == 0; });
+                };
 
-                    if (state->shutdown)
-                        break;
-                }
-
-                // accept also publishes the next listening instance; while every handler slot is
-                // busy a client may connect to it and waits until a slot frees up
-                auto server = winpipe_server_t::accept(listener, state->shutdown_event.get(), log);
-                if (!server)
-                    break;
-
-                {
-                    std::lock_guard lock{ state->active_connections_mutex };
-                    if (state->shutdown)
-                        break;
-                    ++state->active_connections;
-                }
-
-                try
-                {
-                    static_cast<void>(tp([state, functions, s = std::move(*server)]() mutable {
-                        try
-                        {
-                            auto ret = run_pipe_functions(s, *functions);
-                            if (ret == server_shutdown)
-                                state->request_shutdown();
-                        }
-                        catch (...)
-                        {}
-
-                        {
-                            std::lock_guard lock{ state->active_connections_mutex };
-                            --state->active_connections;
-                        }
-                        state->active_connections_changed.notify_all();
-                        }));
-                }
-                catch (...)
+            try
+            {
+                while (!state->shutdown)
                 {
                     {
-                        std::lock_guard lock{ state->active_connections_mutex };
-                        --state->active_connections;
+                        std::unique_lock lock{ state->active_connections_mutex };
+                        state->active_connections_changed.wait(lock, [&] {
+                            return state->shutdown || state->active_connections < max_pending_pipe_connections;
+                        });
+
+                        if (state->shutdown)
+                            break;
                     }
-                    state->active_connections_changed.notify_all();
-                    throw;
+
+                    // Accept publishes the next listening instance while this one is still open.
+                    auto server = winpipe_server_t::accept_for_server(listener, state, log);
+                    if (!server)
+                        break;
+
+                    {
+                        std::lock_guard lock{ state->active_connections_mutex };
+                        if (state->shutdown)
+                            break;
+                        ++state->active_connections;
+                    }
+
+                    try
+                    {
+                        static_cast<void>(tp([state, functions, s = std::move(*server)]() mutable
+                            {
+                                try
+                                {
+                                    // Close the pipe before marking this worker drained, including
+                                    // when the receive loop exits through cancellation.
+                                    auto connection = std::move(s);
+                                    if (run_pipe_functions(connection, *functions) == server_shutdown)
+                                        state->request_shutdown();
+                                }
+                                catch (...)
+                                {}
+                                state->connection_finished();
+                            }));
+                    }
+                    catch (...)
+                    {
+                        state->connection_finished();
+                        throw;
+                    }
                 }
             }
+            catch (...)
+            {
+                state->request_shutdown();
+                close_and_drain();
+                throw;
+            }
 
-            // stop taking clients: nobody would serve one that connected to the listening instance
-            listener.close();
-            std::unique_lock lock{ state->active_connections_mutex };
-            state->active_connections_changed.wait(lock, [&] { return state->active_connections == 0; });
+            close_and_drain();
         }
         else
         {
