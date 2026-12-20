@@ -8,6 +8,7 @@
 #include <list>
 #include <string_view>
 
+#ifdef GBWINDOWS
 namespace gb::yadro::util
 {
     struct pipe_admission_options
@@ -938,3 +939,4 @@ namespace gb::yadro::util
         dispatch.run(listener);
     }
 }
+#endif
