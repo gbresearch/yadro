@@ -496,14 +496,14 @@ namespace gb::yadro::container
         {
             GB_YADRO_JSON_AXE_OPERATORS;
             return *((axe::r_utf8() - '"' - '\\' - axe::r_any('\x00', '\x1f'))
-                | '\\' & (axe::r_any("\"\\/bfnrt") | 'u' & axe::r_many(axe::r_hex(), 4, 4)));
+                | ('\\' & (axe::r_any("\"\\/bfnrt") | ('u' & axe::r_many(axe::r_hex(), 4, 4)))));
         }
 
         inline auto make_json_number()
         {
             GB_YADRO_JSON_AXE_OPERATORS;
             using namespace axe::shortcuts;
-            return ~axe::r_lit('-') & (axe::r_lit('0') | axe::r_any("123456789") & *_d)
+            return ~axe::r_lit('-') & (axe::r_lit('0') | (axe::r_any("123456789") & *_d))
                 & ~(axe::r_lit('.') & +_d) & ~(axe::r_any("eE") & ~axe::r_any("+-") & +_d);
         }
 #undef GB_YADRO_JSON_AXE_OPERATORS
