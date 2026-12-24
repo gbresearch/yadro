@@ -1521,8 +1521,11 @@ namespace
             gbassert(parse_json_value("\"s\"") == json_value("s"));
             gbassert(parse_json_value("[]") == json_value(json_array{}));
 
+            // named, since a temporary in a range-for initializer lasts through the loop only from C++23 (P2718),
+            // which GCC 14 does not implement
+            const auto parsed = parse_json_value(R"({"c":1,"a":2,"b":3})");
             std::string order;
-            for (auto& member : *parse_json_value(R"({"c":1,"a":2,"b":3})").as_object().value())
+            for (auto& member : *parsed.as_object().value())
                 order += member.key();
             gbassert(order == "cab");
         }
