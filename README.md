@@ -132,7 +132,8 @@ configurations live side by side. Code that uses yadro compiles with `-std=c++23
 and links with `-lyadro -lstdc++exp` (libstdc++exp provides `std::stacktrace`). As in the Visual
 Studio projects, JSON parsing uses AXE from `../axe/include`; if it isn't there, the
 Makefile builds without it (`AXE_INCLUDE=<dir>` points elsewhere), and the JSON parsing
-tests are reported as DISABLED.
+tests are reported as DISABLED. Each output records the command it was built with, so the next
+`make` rebuilds what a change of compiler, flags or AXE affects, without a `make clean`.
 
 The Windows-only facilities are compiled out on Linux: named pipes, services and the
 registry import (`gbdb_registry.h`) are left out, and `named_resource_lock::acquire`

@@ -31,7 +31,9 @@
 # it, and the tests that need it are compiled out. AXE=1 or AXE=0 forces it on or off.
 #
 # CPPFLAGS, CXXFLAGS, LDFLAGS and LDLIBS given on the command line are added to the flags below, e.g.
-# make CXXFLAGS=-fsanitize=address LDFLAGS=-fsanitize=address.
+# make CXXFLAGS=-fsanitize=address LDFLAGS=-fsanitize=address. Whatever changes the command that
+# builds an output (the compiler, a flag, AXE found or not) rebuilds it, as does a change to any
+# header it includes, AXE's among them.
 #
 # Outputs, laid out as in the Visual Studio projects, where PLATFORM is <os>-<compiler>, e.g.
 # linux-g++-14, and Config is Release or Debug:
@@ -59,8 +61,11 @@ COMPILER_ID    := $(if $(findstring clang,$(shell $(CXX) --version 2>/dev/null))
 COMPILER_MAJOR := $(firstword $(subst ., ,$(shell $(CXX) -dumpversion 2>/dev/null)))
 MIN_MAJOR      := $(if $(filter clang,$(COMPILER_ID)),20,14)
 
+# the goals that build something, so need a working compiler and current flags files (see below)
+BUILD_GOALS := $(filter-out help clean clean-all,$(or $(MAKECMDGOALS),all))
+
 # an older compiler fails with errors deep in the headers, so say what is needed instead
-ifneq ($(filter-out help clean clean-all,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(BUILD_GOALS),)
   ifeq ($(shell [ "$(COMPILER_MAJOR)" -ge $(MIN_MAJOR) ] 2>/dev/null && echo ok),)
     $(error $(CXX) is $(COMPILER_ID) $(or $(COMPILER_MAJOR),of unknown version); yadro needs GCC 14 or Clang 20 or later, e.g. make CXX=g++-14)
   endif
@@ -115,7 +120,14 @@ endif
 
 CXXSTD        := -std=c++23
 YADRO_FLAGS    = $(AXE_FLAGS) $(CPPFLAGS) $(CXXSTD) $(CONFIG_FLAGS) $(ARCH_FLAGS) -pthread
-DEPFLAGS       = -MMD -MP
+# -MD rather than -MMD, which leaves out the headers of -isystem directories such as AXE's
+DEPFLAGS       = -MD -MP
+
+# the commands that compile and link, less their files
+LIB_COMPILE    = $(CXX) $(YADRO_FLAGS) $(WARN_FLAGS) $(CXXFLAGS)
+TEST_COMPILE   = $(CXX) $(YADRO_FLAGS) $(WARN_FLAGS) $(TEST_WARN_FLAGS) $(CXXFLAGS)
+TEST_LINK      = $(CXX) -pthread $(LDFLAGS) $(STACKTRACE_LIBS) $(LDLIBS)
+CHECK_COMPILE  = $(CXX) $(AXE_FLAGS) $(CPPFLAGS) -I. $(CXXSTD) $(ARCH_FLAGS) -Wall -Wextra -Werror $(CXXFLAGS) -fsyntax-only
 
 #-----------------------------------------------------------------------------
 # sources: the same as in vs/yadro.vcxproj and vs/yadro_test.vcxproj
@@ -158,6 +170,42 @@ LIB_OBJECTS  := $(LIB_SOURCES:%.cpp=$(LIB_OBJ_DIR)/%.o)
 TEST_OBJECTS := $(TEST_SOURCES:%.cpp=$(TEST_OBJ_DIR)/%.o)
 
 #-----------------------------------------------------------------------------
+# flags files: make compares only timestamps, so each set of outputs also depends on a file that
+# records the command it is built with. A flags file whose command changed (another compiler, CXXFLAGS,
+# WERROR, AXE found or not, ...) is deleted here, and its rule writes it again, newer than the outputs,
+# which therefore rebuild; one whose command is unchanged is left alone.
+
+LIB_FLAGS_FILE   := $(LIB_OBJ_DIR)/compile.flags
+TEST_FLAGS_FILE  := $(TEST_OBJ_DIR)/compile.flags
+LINK_FLAGS_FILE  := $(TEST_OBJ_DIR)/link.flags
+CHECK_FLAGS_FILE := $(CHECK_DIR)/compile.flags
+
+# $(1) as one single-quoted shell word
+quote = '$(subst ','\'',$(strip $(1)))'
+# deletes the flags file $(1) unless it records the command $(2)
+forget_changed_flags = $(shell [ "$$(cat $(1) 2>/dev/null)" = $(call quote,$(2)) ] || rm -f $(1))
+
+ifneq ($(BUILD_GOALS),)
+  $(call forget_changed_flags,$(LIB_FLAGS_FILE),$(LIB_COMPILE))
+  $(call forget_changed_flags,$(TEST_FLAGS_FILE),$(TEST_COMPILE))
+  $(call forget_changed_flags,$(LINK_FLAGS_FILE),$(TEST_LINK))
+  $(call forget_changed_flags,$(CHECK_FLAGS_FILE),$(CHECK_COMPILE))
+endif
+
+$(LIB_FLAGS_FILE):   ; @mkdir -p $(@D) && printf '%s\n' $(call quote,$(LIB_COMPILE)) > $@
+$(TEST_FLAGS_FILE):  ; @mkdir -p $(@D) && printf '%s\n' $(call quote,$(TEST_COMPILE)) > $@
+$(LINK_FLAGS_FILE):  ; @mkdir -p $(@D) && printf '%s\n' $(call quote,$(TEST_LINK)) > $@
+$(CHECK_FLAGS_FILE): ; @mkdir -p $(@D) && printf '%s\n' $(call quote,$(CHECK_COMPILE)) > $@
+
+# with -j, make would look at files that clean is still removing, and keep believing they exist, so a
+# clean together with a build runs serially
+ifneq ($(filter clean clean-all,$(MAKECMDGOALS)),)
+  ifneq ($(BUILD_GOALS),)
+    .NOTPARALLEL:
+  endif
+endif
+
+#-----------------------------------------------------------------------------
 # build
 
 .PHONY: all lib test_exe test check-headers clean clean-all help
@@ -173,17 +221,17 @@ $(LIBRARY): $(LIB_OBJECTS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(TEST_EXE): $(TEST_OBJECTS) $(LIBRARY)
+$(TEST_EXE): $(TEST_OBJECTS) $(LIBRARY) $(LINK_FLAGS_FILE)
 	@mkdir -p $(@D)
 	$(CXX) -pthread $(LDFLAGS) -o $@ $(TEST_OBJECTS) $(LIBRARY) $(STACKTRACE_LIBS) $(LDLIBS)
 
-$(LIB_OBJ_DIR)/%.o: %.cpp
+$(LIB_OBJ_DIR)/%.o: %.cpp $(LIB_FLAGS_FILE)
 	@mkdir -p $(@D)
-	$(CXX) $(YADRO_FLAGS) $(WARN_FLAGS) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(LIB_COMPILE) $(DEPFLAGS) -c $< -o $@
 
-$(TEST_OBJ_DIR)/%.o: %.cpp
+$(TEST_OBJ_DIR)/%.o: %.cpp $(TEST_FLAGS_FILE)
 	@mkdir -p $(@D)
-	$(CXX) $(YADRO_FLAGS) $(WARN_FLAGS) $(TEST_WARN_FLAGS) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(TEST_COMPILE) $(DEPFLAGS) -c $< -o $@
 
 test: $(TEST_EXE)
 ifneq ($(AXE),1)
@@ -200,30 +248,29 @@ endif
 CHECK_HEADERS := $(sort $(wildcard util/*.h container/*.h archive/*.h async/*.h))
 CHECK_UNITS   := $(CHECK_HEADERS:%.h=$(CHECK_DIR)/%.h.ok) $(CHECK_DIR)/gb_test_usage.ok \
                  $(LIB_SOURCES:%.cpp=$(CHECK_DIR)/%.cpp.ok)
-CHECK_FLAGS    = $(AXE_FLAGS) $(CPPFLAGS) -I. $(CXXSTD) $(ARCH_FLAGS) -Wall -Wextra -Werror $(CXXFLAGS) \
-                 -fsyntax-only -MMD -MP -MF $@.d -MT $@
+CHECK_COMMAND  = $(CHECK_COMPILE) -MD -MP -MF $@.d -MT $@
 
 check-headers: $(CHECK_UNITS)
 	@echo "check-headers: all $(words $(CHECK_UNITS)) translation units compiled ($(CXX), AXE=$(AXE))"
 
-$(CHECK_DIR)/%.h.ok: %.h
+$(CHECK_DIR)/%.h.ok: %.h $(CHECK_FLAGS_FILE)
 	@mkdir -p $(@D)
 	@printf '#include <%s>\n' $< > $(CHECK_DIR)/$*.h.cpp
-	$(CXX) $(CHECK_FLAGS) $(CHECK_DIR)/$*.h.cpp
+	$(CHECK_COMMAND) $(CHECK_DIR)/$*.h.cpp
 	@touch $@
 
-$(CHECK_DIR)/gb_test_usage.ok: util/gbtest.h
+$(CHECK_DIR)/gb_test_usage.ok: util/gbtest.h $(CHECK_FLAGS_FILE)
 	@mkdir -p $(@D)
 	@printf '%s\n' '#include <util/gbtest.h>' \
 	    'GB_TEST(header_check, without_policy) {}' 'GB_TEST(header_check, with_policy, std::launch::async) {}' \
 	    'GB_TEST_IF(true, header_check, if_without_policy) {}' 'GB_TEST_IF(false, header_check, if_with_policy, std::launch::async) {}' \
 	    > $(CHECK_DIR)/gb_test_usage.cpp
-	$(CXX) $(CHECK_FLAGS) $(CHECK_DIR)/gb_test_usage.cpp
+	$(CHECK_COMMAND) $(CHECK_DIR)/gb_test_usage.cpp
 	@touch $@
 
-$(CHECK_DIR)/%.cpp.ok: %.cpp
+$(CHECK_DIR)/%.cpp.ok: %.cpp $(CHECK_FLAGS_FILE)
 	@mkdir -p $(@D)
-	$(CXX) $(CHECK_FLAGS) $<
+	$(CHECK_COMMAND) $<
 	@touch $@
 
 #-----------------------------------------------------------------------------
