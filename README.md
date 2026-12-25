@@ -73,7 +73,8 @@ yadro/
 │   └── gbalgorithm.h      module header
 ├── simulator/             discrete-event simulator     (gb::sim)
 │   └── simulator.h        module header
-├── test/                  unit tests, one file per module, plus the test driver
+├── test/                  unit tests, one file per module or facility, plus the test driver
+├── tools/                 check_headers.ps1: header self-containment and /W4 check
 ├── vs/                    Visual Studio solution and projects (library + tests)
 ├── Makefile               GNU make build for GCC and Clang (library + tests)
 └── docs/                  design specs and implementation plans
@@ -150,23 +151,28 @@ Namespace `gb::yadro::util`, aggregate header `util/gbutil.h`.
 
 | Header                 | Facilities |
 |------------------------|------------|
-| `gberror.h`            | `gbassert(cond[, msg])`: assertion that throws `failed_assertion` with the source location, and allocates nothing when it passes. Also `throw_error<E>()`, `must_throw(fn)`, `error_t<N, Base>` numbered errors, `exception_t<Data>` exceptions with an optional payload, source location and stack trace, `stack_trace()`, and the variadic `to_string` / `to_wstring`. |
-| `gbtest.h`             | A lightweight unit-test framework: `GB_TEST(suite, name[, launch_policy])` registers a test, `GB_TEST_IF(condition, suite, name[, launch_policy])` one that runs only when a constant condition holds (otherwise it is reported as DISABLED), and `tester` runs, filters (`disable_suites`, `disable_tests`) and logs tests, optionally in parallel on the thread pool. |
+| `gberror.h`            | `gbassert(cond[, msg])`: assertion that throws `failed_assertion` with the source location, and allocates nothing when it passes. Also `throw_error<E>()`, `must_throw(fn)`, `error_t<N, Base>` numbered errors, `exception_t<Data>` exceptions with an optional payload, source location and stack trace, `stack_trace()`, and the variadic `to_string` / `to_wstring`. The message can also be a callable that builds it, which runs only when the assertion fails. Comparison assertions (`gbassert_eq`, `gbassert_ne`, `gbassert_lt`, `gbassert_le`, `gbassert_gt`, `gbassert_ge`) report both operands, compare integers by value whatever their signedness, and don't allocate when they pass. |
+| `gbtest.h`             | A lightweight unit-test framework: `GB_TEST(suite, name[, launch_policy])` registers a test, `GB_TEST_IF(condition, suite, name[, launch_policy])` one that runs only when a constant condition holds (otherwise it is reported as DISABLED), and `tester` runs, selects (`run_only_suites`, `run_only_tests`, with `*` and `?` wildcards), disables (`disable_suites`, `disable_tests`), lists and logs tests, optionally in parallel on the thread pool. `tester::run(argc, argv)` handles the `--suite`, `--test`, `--list` and `--help` options. Suites and tests run in registration order. |
 | `gblog.h`              | Thread-safe `logger` that writes to any number of streams or files, organized into categories, plus `tab` for column alignment. |
 | `gbtimer.h`, `gbmacro.h` | `accumulating_timer` and scope timers for profiling, the `GB_TIMER(name, unit)` macro, and macro concatenation/stringification helpers. |
 | `time_util.h`          | Time stamps, Delphi `TDateTime` conversion (`datetime_to_chrono`), `week_of_year`, `to_time_point`, process id. |
 | `string_util.h`        | UTF-8/UTF-16 conversion, base64 encode/decode, `tokenize`, span/string comparison, and MD5 (`md5`, `md5string`, `md5digest`). |
+| `sha256.h`             | SHA-256 through Windows CNG: a streaming `sha256` (shaped like `md5`), `sha256digest`/`sha256string`, and file digests (`sha256_file_digest`, `sha256_file_string`). The hash is Windows-only; the hex helpers (`to_hex_string`, `parse_sha256_hex`) are portable. |
 | `hash_util.h`          | `make_hash` for values, tuples, ranges and aggregates, and 128-bit xxHash (`xxhash128_scalar`, `xxhash128_stream`, AVX2 variant). |
 | `tuple_functions.h`    | Compile-time tuple algorithms: `tuple_foreach`, `tuple_transform`, `tuple_split`, `subtuple`, `tuple_to_variant`, `make_flat_tuple`, `tuple_min`/`tuple_max`, and `aggregate_to_tuple`/`class_to_tuple` for reflecting aggregates. |
 | `traits.h`             | `callable_traits` (function signature introspection) and the detection idiom (`is_detected`, `detected_or`, and related traits). |
 | `misc.h`               | Assorted helpers: `almost_equal`, `raii`/`retainer` scope guards, `locked_resource`/`locked_call`, `movable_atomic`, `mixin`, `fast_random`, `window_function`, `tmp_file_cleaner_t`. |
 | `gbmemory.h`           | `aligned_allocator`, `aligned_array`, `make_unique_array`, `create_unique`, `make_unique_copy`. |
 | `hybrid_mutex.h`       | `hybrid_mutex`: spins briefly, then falls back to atomic wait/notify under sustained contention; works with `std::lock_guard`/`std::unique_lock`. |
+| `durable_file.h`       | Crash-safe persistence. `atomic_replace_file(path, bytes, text or writer)` replaces a file so that after a crash or power loss it holds the complete old or the complete new content, never a partial file. It writes a temp file in the same directory, flushes it, and renames it over the target. `append_only_file` is a single-writer journal with `append`, `flush`, `read_at`, and `size`/`truncate_to` to recover from a torn tail. Errors are `file_io_error` (carrying the OS error code). Two subclasses tell "new content in place but durability unconfirmed" (`replace_not_durable_error`) and "outcome unknown" (`replace_outcome_unknown_error`) apart from "old content kept". The header comment describes what each platform guarantees. |
+| `filesystem_path.h`    | Path normalization for file I/O: `logical_file_path` (the ordinary absolute spelling used for keys and messages), `native_file_path` (the `\\?\` extended spelling that lifts Windows' `MAX_PATH` limit, used only at the OS call), `logical_path_less`, and `resolve_file_reference`, which resolves a relative reference and refuses one that escapes its permitted root. |
+| `checked_file_read.h`  | `checked_file_input`: an `std::istream` over a file that keeps the OS error from a failed open or read and throws it as `file_read_error`, so a read failure isn't mistaken for end of file. |
 | `file_mutex.h`         | `global_mutex`: a named, inter-process mutex (exclusive, shared and timed locking), backed by a lock file on POSIX and a named mutex on Windows. |
 | `named_resource_lock.h`| `named_resource_lock::acquire(scope, path)`: an exclusive, fail-fast inter-process lock identified by a scope name and a filesystem path. Currently implemented on Windows only. |
 | `gnuplot.h`            | A `gnuplot` wrapper that builds plots (`plot_t`, `plotstyle`, multi-pane layouts) from C++ data. |
-| `gbwin.h`              | Windows helpers (only when `GBWINDOWS` is defined): `dll` loader, UUID strings, temporary file paths, `micro_sleep`. |
-| `win_pipe.h`           | Windows named-pipe RPC: `start_server(pipename, [options,] log, fn...)` exposes a list of functions, by index or as `std::tuple{ "name", fn }`, and `winpipe_client_t::request<R>(index or name, args...)` calls them, with arguments and results serialized through `archive`. Pipes are secure by default; see [Named-pipe security](#named-pipe-security). |
+| `gbwin.h`              | Windows helpers (only when `GBWINDOWS` is defined): `dll` loader, `unique_win_handle` (an owning handle wrapper), UUID strings, temporary file paths, `micro_sleep`. |
+| `win_pipe.h`           | Windows named-pipe RPC: `start_server(pipename, [options,] log, fn...)` exposes a list of functions, by index or as `std::tuple{ "name", fn }`, and `winpipe_client_t::request<R>(index or name, args...)` calls them, with arguments and results serialized through `archive`. Pipes are secure by default; see [Named-pipe security](#named-pipe-security). Timeouts are configurable (`server_idle_timeout`, `server_io_timeout`), and a busy pipe is retried for up to two seconds when a client connects. A named route of type `acknowledged_pipe_shutdown{ allow }` lets a client ask the server to shut down and get an answer: accepted, already started or refused. |
+| `win_pipe_server_dispatch.h` | `start_dispatched_pipe_server(pool, pipe, ...)`: an opt-in server for named routes that runs requests on a thread pool. Data requests are admitted into a bounded number of slots (`pipe_admission_options`), and routes marked with `pipe_control_route` run apart from them, so that a full data queue can't block control requests. The indexed `start_server` API and existing clients are unchanged. `gbutil.h` doesn't include this header; include it directly. |
 | `win_service.h`        | Run an executable as a Windows service (`win_service_main`, `win_service_install`). |
 
 Example: assertions and logging
@@ -198,6 +204,8 @@ Clients running as the server's own account are unaffected. Everyone else is ref
 | Clients on other machines | `pipe_server_options{ .allow_remote_clients = true }`, plus a DACL entry for their accounts |
 | Several independent server processes on one pipe name | `pipe_server_options{ .first_pipe_instance = false }` |
 | A trusted server that impersonates its clients | `pipe_client_options{ .allow_impersonation = true }` on the client |
+
+Clients can also check who they are talking to before sending anything. With `pipe_client_options{ .verify_server_user = true }`, the client checks that the process that created the pipe instance runs as the client's own user. `.expected_server_sid` names another account, and `.min_server_integrity` sets the lowest acceptable integrity level. When the check fails, the client closes the pipe and its constructor throws. This guards against a rogue instance created by a weaker process; the comments on `pipe_client_options` describe its limits.
 
 Grant other accounts access through `pipe_client_ace`, not `GW` or `GA`: on a pipe those include the right to create pipe instances, which would let that account run its own instance and receive other clients' connections. Processes running as the server's own account keep that right, because the server needs it to create its later instances. `pipe_server_options` also accepts caller-owned `SECURITY_ATTRIBUTES`. The comments in `util/win_pipe.h` give the details.
 
@@ -315,7 +323,8 @@ in a string pool and deduplicates arrays in data pools, which keeps nodes small.
 strings, and typed arrays. `concurrent_json_db` adds snapshot publishing so readers see a
 consistent state while writers update it. The database is serializable through `archive`.
 It also supports operation logging to JSONL files and integrity scans, including checks of
-external blob files.
+external blob files. File writes (JSON files, external blobs, binary saves) replace files
+durably through `util::atomic_replace_file` and never delete the target first.
 
 - `gbdb_json.h`: a JSON reader and writer (`write_json`, `write_json_file`,
   `write_json_subtree`, `insert_json`, `insert_json_file`) with merge policies,
@@ -326,7 +335,13 @@ external blob files.
   the cap plus one byte). Out-of-range integers are rejected unless `big_integers` is
   `to_double`. A file manifest never changes these limits.
 - `gbdb_json_path.h`: path-addressed JSON I/O (`write_json_path`, `insert_json_at_path`).
-- `gbdb_file.h`: atomic binary save (`save_json_db_file`).
+- `gbdb_file.h`: binary save (`save_json_db_file`, durable through `atomic_replace_file`) and load
+  (`load_json_db_file`).
+- `gbdb_read_error.h`: the errors readers throw when input is rejected, kept apart from programming
+  errors. `json_db_decode_error` (a `std::logic_error`) is for a valid JSON document that
+  the `json_db` value model can't hold, for example mixed or nested arrays.
+  `blob_integrity_error` is for an external blob whose size or MD5 doesn't match.
+  A failed file read surfaces as `util::file_read_error`.
 - `gbdb_registry.h`: import a Windows registry tree into a `json_db` and write one back
   (`read_registry_tree`, `write_registry_tree`), with a mock backend for tests.
 
@@ -474,6 +489,18 @@ suites. Build and run the `yadro_test` project, or `make test` on Linux. A few s
 (for example `bounded_priority_queue_test` and the live Windows registry integration test)
 are skipped unless you pass `--run-all`. The process exits with 0 when all enabled tests
 pass and -1 otherwise.
+
+The driver passes its command line to `tester::run`, so a run can be narrowed down:
+
+```
+yadro_test --list                         # print the tests as <suite>.<name>, without running them
+yadro_test --suite json --suite util      # run only these suites
+yadro_test --test "container.gbdb_*"      # run only the matching tests; * and ? are wildcards
+yadro_test --help                         # all options, including --run-all
+```
+
+A name that matches no test is an error, so a typo can't silently run nothing. A test that
+is disabled stays disabled even when it is selected.
 
 `tools/check_headers.ps1` checks what the test project cannot, since it includes everything
 through `include/yadro.h`: that each header under `util/`, `container/`, `archive/` and
